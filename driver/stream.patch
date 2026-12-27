@@ -1,0 +1,114 @@
+--- a/printer_stock.h
++++ b/printer_stock.h
+@@ -8,10 +8,8 @@
+ 
+ /* ---- the print ---------------------------------------------------------------------------------------------------------------------
+- * Buffer layout of the stock print loop 0x0204ab68: PST_DOTS rows of `lines` bytes, row k = head dot k, column = printed line,
+- * 0 = black, 255 = white. For a photo: row k = picture row k (top row = dot 0), column t = picture column t (left column printed first);
+- * photo.c makes it, NOTES.md says why that is upright on the paper. */
++ * Render one 384-dot row per advance, dot zero at the top. */
+ #define PST_DOTS 384u                   /* stock: 384 bits shifted per pass (0x0204ad38..0x0204adc0, row count 384) */
+ #define PST_PASSES 32u                  /* stock: 32 passes per half-line (0x0204ae10), two half-lines per line (0x0204ae28) */
+-#define PST_PRINT_LINES_MAX 2048u       /* Bounded continuous panorama at 384 dots. */
++#define PST_PRINT_LINES_MAX 8786u       /* 4576 columns at 384/200 scale rounded to even. */
+ #define PST_POST_FEED_LINES 80u         /* stock: 40 x two calls of the four-half-step routine after a print (0x0204afb8..0x0204afe0) */
+ #define PST_FEED_LONG_LINES 160u        /* DOWN held 1 s: printer3's long feed */
+@@ -93,7 +91,14 @@
+ extern const uint8_t pst_half_step_table[8];
+ 
++/* The renderer is deterministic and does no I/O. Only preflight
++ * can call the optional event pump. No callbacks to USB under power. */
++struct pst_source {
++    void (*row)(unsigned index, uint8_t *dots);
++    void (*idle)(void);
++    unsigned skip;
++};
+ /* A print buffer's figures (reads only): dark pixels (<= 128), heated dot-passes and their share, and whether it is under the limit */
+ struct pst_buffer_info { unsigned lines, dark, heated, heated_percent, ok; };
+-void pst_buffer_figures(const uint8_t *buffer, unsigned lines, struct pst_buffer_info *out);
++void pst_buffer_figures(const struct pst_source *source, unsigned lines, struct pst_buffer_info *out);
+ 
+ /* ---- one press ----------------------------------------------------------------------------------------------------------------- */
+@@ -135,9 +140,9 @@
+     struct pst_snapshot before, during, after;   /* just before PB6 high (entry values), end of the motion (PB6 still on), after restore */
+ };
+-/* The whole of one key press. buffer != NULL: checks, I2C off and PD13/PD15 as stock, PA6 and PA7 as stock, PB6 on, the stock waits, paper
++/* The whole of one key press. source != NULL: checks, I2C off and PD13/PD15 as stock, PA6 and PA7 as stock, PB6 on, the stock waits, paper
+  * and thermistor as the stock job, the stock supply routine, `lines` (<= PST_PRINT_LINES_MAX) lines of the buffer through the stock print
+- * loop, `feed_lines` lines of the stock feed, phases off, PB6 off, everything put back. buffer == NULL: the same without the print and
++ * loop, `feed_lines` lines of the stock feed, phases off, PB6 off, everything put back. source == NULL: the same without the print and
+  * without touching I2C/PD13/PD15, `feed_lines` lines (printer3's feed). The caller stops the image capture before (stock 0x0200980c). */
+-void pst_job(struct pst_job *j, const uint8_t *buffer, unsigned lines, unsigned feed_lines);
++void pst_job(struct pst_job *j, const struct pst_source *source, unsigned lines, unsigned feed_lines);
+ 
+ /* Stock 0x02049a74..0x02049ad8 */
+--- a/printer_stock.c
++++ b/printer_stock.c
+@@ -318,13 +318,17 @@
+ /* Passes that heat a byte v (stock rule: pass p heats when v <= 8 p): 32 - ceil(v / 8), 0 from v = 249 on. */
+ static unsigned passes_of(unsigned v) { return v > 248u ? 0u : 32u - (v + 7u) / 8u; }
+-void pst_buffer_figures(const uint8_t *buffer, unsigned lines, struct pst_buffer_info *out) {
++static uint8_t dots_row[PST_DOTS];
++void pst_buffer_figures(const struct pst_source *source, unsigned lines, struct pst_buffer_info *out) {
+     unsigned dark = 0, heated = 0, first = 0;
+-    if (lines > PST_PRINT_LINES_MAX) { memset(out, 0, sizeof *out); return; }
+-    /* Row-major buffer. Preserve both preflight heat checks without
+-     * moving pixels or interrupting the motor at the midpoint. */
+-    for (unsigned dot = 0; dot < PST_DOTS; ++dot) {
+-        const uint8_t *row = buffer + dot * lines;
+-        for (unsigned line = 0; line < lines; ++line) {
+-            unsigned v = row[line], passes = passes_of(v);
++    if (!source || !source->row || lines > PST_PRINT_LINES_MAX ||
++        source->skip > PST_PRINT_LINES_MAX - lines) {
++        memset(out, 0, sizeof *out);
++        return;
++    }
++    for (unsigned line = 0; line < lines; ++line) {
++        if (source->idle && !(line & 31)) source->idle();
++        source->row(source->skip + line, dots_row);
++        for (unsigned dot = 0; dot < PST_DOTS; ++dot) {
++            unsigned v = dots_row[dot], passes = passes_of(v);
+             if (v <= 128u) ++dark;
+             heated += passes;
+@@ -391,5 +395,5 @@
+ /* ---- the print: stock 0x0204ab68 with the stock job's arguments (buffer, mode 0 = gray, density, width = lines, height = 384, battery).
+  * Returns PST_DONE or the reason it stopped. Called with PB6 high, the phases low, the head pins set up. */
+-static enum pst_outcome print_lines(struct pst_job *j, const uint8_t *buffer, unsigned width) {
++static enum pst_outcome print_lines(struct pst_job *j, const struct pst_source *source, unsigned width) {
+     /* 0x0204abd0: the starting temperature band sets the upper bound for this print */
+     j->therm_print_err = (int8_t)thermistor_read(&j->therm_print);
+@@ -403,9 +407,10 @@
+     j->therm_trace[0] = j->therm_print;
+     for (unsigned line = 0; line < width; ++line) {                            /* 0x0204accc: column r2 = 0 .. width - 1 */
++        source->row(source->skip + line, dots_row);
+         uint32_t line_units = 0;
+         for (unsigned half = 0; half < 2u; ++half) {                           /* 0x0204ace0 r20 = 0, 0x0204ae30 r20 = 1 */
+             for (unsigned pass = 0; pass < PST_PASSES; ++pass) {               /* 0x0204acf0 r18 = 0 .. 31 */
+                 j->half_steps_print += motor_print_step(pass + 32u * half);    /* 0x0204ad2c */
+-                const unsigned dots = head_shift_pass(buffer, width, line, 8u * pass, half);  /* 0x0204ad18 threshold, 0x0204ad38..0x0204adc0 */
++                const unsigned dots = head_shift_pass(dots_row, 1, 0, 8u * pass, half);  /* 0x0204ad18 threshold, 0x0204ad38..0x0204adc0 */
+                 head_latch();                                                  /* 0x0204adc4..0x0204adec */
+                 uint32_t count = (dots >> 3) + j->base_count;                  /* 0x0204adf0..0x0204adf8 */
+@@ -459,6 +464,6 @@
+  *   0x0204afe4  every exit: 0x0204a454(0) = phases low, PB6 low (0x0204a4d0); PB6 low again (0x0204b008)
+  * and after the job 0x0204bd68 -> 0x020332d8: the I2C pins and controller back on              -> head_pins_restore, i2c restores */
+-void pst_job(struct pst_job *j, const uint8_t *buffer, unsigned lines, unsigned feed_lines) {
+-    const unsigned print = buffer != 0;
++void pst_job(struct pst_job *j, const struct pst_source *source, unsigned lines, unsigned feed_lines) {
++    const unsigned print = source != 0;
+     memset(j, 0, sizeof *j);
+     if (feed_lines > PST_LINES_MAX) feed_lines = PST_LINES_MAX;
+@@ -471,5 +476,5 @@
+     if (j->refused) { j->outcome = PST_REFUSED_PINS; pst_snapshot(&j->after); return; }     /* nothing written */
+     if (print) {
+-        pst_buffer_figures(buffer, lines, &j->buffer_info);
++        pst_buffer_figures(source, lines, &j->buffer_info);
+         if (!j->buffer_info.ok) { j->outcome = PST_REFUSED_BUFFER; j->why = "picture heats more than the allowed share of dot-passes, or has no line"; pst_snapshot(&j->after); return; }
+     }
+@@ -510,5 +515,5 @@
+             j->outcome = PST_DONE;
+             if (print) {
+-                j->outcome = print_lines(j, buffer, lines);   /* 0x0204afa8 */
++                j->outcome = print_lines(j, source, lines);   /* 0x0204afa8 */
+                 j->t_print_end = apx_ticks();
+                 pa9_clear(0x8000u);                             /* PA9 is already low here (strobe_pulse); belt and braces */
