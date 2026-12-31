@@ -1,0 +1,57 @@
+--- a/src/display_st7789.c
++++ b/src/display_st7789.c
+@@ -284,4 +284,17 @@
+     luma=y_plane;chroma=vu_plane;dma_pitch=pitch;dma_rows=h;dma=2;return 0;
+ }
++/* Overlay 0 reads a tightly packed portrait frame. The caller owns both
++ * buffers until this transaction completes, just as for NV21. */
++static const uint16_t *pc_palette;
++static unsigned pc_count;
++enum { PC_INDEXED_DMA=3 };
++int pc_display_indexed(const uint8_t *pixels,const uint16_t *palette,unsigned count);
++int pc_display_indexed(const uint8_t *pixels,const uint16_t *palette,unsigned count) {
++    if(!palette || !count || count>255 || !ddr_range(pixels,240*320))return -1;
++    if(queue(0,0,240,320)<0)return -1;
++    luma=pixels;dma_pitch=240;dma_rows=320;dma=PC_INDEXED_DMA;
++    pc_palette=palette;pc_count=count;
++    return 0;
++}
+ static uint8_t clamp_chroma(int value) {
+     return value<0?0:value>255?255:value;
+@@ -320,10 +333,19 @@
+     apx_spr_write(LCD_STATUS,0x00809f00);apx_spr_write(0xc80c,0);
+     apx_spr_write(0xc810,geometry);apx_spr_write(0xc820,geometry);
+-    apx_spr_write(0xc828,(uintptr_t)luma);apx_spr_write(0xc830,(uintptr_t)chroma);
+-    apx_spr_write(0xc82c,dma_pitch/4);apx_spr_write(0xc834,dma_pitch/4);
++    if(dma==PC_INDEXED_DMA) {
++        /* Same overlay and identity scaler as the JT5295 Rust LCD driver.
++         * Program opaque RGB565 words only while the compositor is stopped. */
++        volatile uint32_t *palette=(volatile uint32_t *)(uintptr_t)0x50000;
++        for(unsigned i=0;i<pc_count;i++)palette[i]=(31u<<16)|pc_palette[i];
++        apx_spr_write(0xc83c,geometry);apx_spr_write(0xc840,0);
++        apx_spr_write(0xc844,(uintptr_t)luma);apx_spr_write(0xc848,rect_w*dma_rows-1);
++    } else {
++        apx_spr_write(0xc828,(uintptr_t)luma);apx_spr_write(0xc830,(uintptr_t)chroma);
++        apx_spr_write(0xc82c,dma_pitch/4);apx_spr_write(0xc834,dma_pitch/4);
++    }
+     apx_spr_write(0xc920,65536);apx_spr_write(0xc924,65536);
+     apx_spr_write(0xc928,geometry);apx_spr_write(0xc92c,geometry);
+-    /* RGB565 output, YUV conversion, identity scaler, main plane only. */
+-    apx_spr_write(0xc818,0x52081);
++    /* Select exactly one plane. */
++    apx_spr_write(0xc818,dma==PC_INDEXED_DMA?0x52082:0x52081);
+     apx_spr_write(0xa840,rect_w);apx_spr_write(0xa844,dma_rows);
+     apx_spr_write(0xa848,rect_w-1);apx_spr_write(0xa84c,dma_rows-1);
+@@ -363,5 +385,5 @@
+             if(dma==1 && strip_converted<strip_height) { convert_strip();return; }
+             if(apx_dma_clean(luma,dma_pitch*dma_rows)<0 ||
+-               apx_dma_clean(chroma,dma_pitch*(dma_rows/2))<0) {
++               (dma!=PC_INDEXED_DMA && apx_dma_clean(chroma,dma_pitch*(dma_rows/2))<0)) {
+                 apx_display_shutdown();state=APX_DISPLAY_ERROR;return;
+             }
+@@ -371,4 +393,5 @@
+             if((status&0x80000008u)==0x80000008u && (apx_spr_read(0xc80c)&1)) {
+                 apx_spr_write(0xc800,0);apx_spr_write(0xc818,0);
++                if(dma==PC_INDEXED_DMA)apx_spr_write(0xc844,0);
+                 apx_spr_write(0xc828,0);apx_spr_write(0xc830,0);
+                 apx_spr_write(0xc80c,0);

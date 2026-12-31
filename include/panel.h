@@ -8,29 +8,68 @@ static const uint16_t accents[]={0x0044,0xbfe9,0x5fff,
     0x02eb,0x03af,0x0492,0x0556,0x1639,0x2efc,0x47bf,0x5fff};
 enum { PULSE_BASE=CYAN+1, COLOURS=256+sizeof accents/sizeof accents[0] };
 #endif
-static uint32_t components[COLOURS] BANK;
+/* 0xff is the controller's run marker, including in an otherwise raw frame. */
+enum { PC_RUN=255 };
+static uint8_t pc_lookup[COLOURS] BANK;
+static uint16_t pc_colours[PC_RUN] BANK;
+static unsigned pc_used;
+int pc_display_indexed(const uint8_t *,const uint16_t *,unsigned);
 static void init_panel(void){
-    for(unsigned index=0;index<COLOURS;index++){
 #ifdef PC_RGB565
-        unsigned p=index;
+    memset(pc_lookup,PC_RUN,sizeof pc_lookup);
+    pc_used=0;
 #else
-        unsigned p=index<256?(index>>3)*2049u+((index>>2)<<5):
-            accents[index-256];
-#endif
-        unsigned r=(p>>11)*255/31,g=((p>>5)&63)*255/63,b=(p&31)*255/31;
-        unsigned l=(77*r+150*g+29*b+128)>>8;
-        components[index]=l|(r<<10)|(b<<20);
-        if(!(index&4095))poll();
+    /* The existing grey ramp has 64 distinct RGB565 words, including white. */
+    for(unsigned i=0;i<256;i++){
+        pc_lookup[i]=i>>2;
+        pc_colours[i>>2]=(i>>3)*2049u+((i>>2)<<5);
     }
+    pc_used=64;
+    _Static_assert(COLOURS-256+64<=PC_RUN,"Too many panel accents");
+    for(unsigned i=256;i<COLOURS;i++){
+        pc_lookup[i]=pc_used;
+        pc_colours[pc_used++]=accents[i-256];
+    }
+#endif
 }
-static void present(void){
-    display_idle();
-    if(apx_display_status()!=APX_DISPLAY_READY)return;
+static int pc_pack_panel(void){
+#ifdef PC_RGB565
+    /* Clear only the entries touched last time, even after palette overflow. */
+    while(pc_used)pc_lookup[pc_colours[--pc_used]]=PC_RUN;
+#endif
+    for(unsigned y=0;y<240;y++){
+        for(unsigned x=0;x<320;x++){
+            unsigned p=rgb[y*320+x];
+            unsigned id=pc_lookup[p];
+#ifdef PC_RGB565
+            if(id==PC_RUN){
+                if(pc_used==PC_RUN)return 0;
+                id=pc_used++;
+                pc_lookup[p]=id;
+                pc_colours[id]=p;
+            }
+#endif
+            panel_frame[(319-x)*240+y]=id;
+        }
+        if(!(y%16))poll();
+    }
+    return 1;
+}
+#if defined(PC_RGB565) || defined(PC_FORCE_NV21)
+static uint32_t pc_component(unsigned p){
+#ifndef PC_RGB565
+    p=pc_colours[pc_lookup[p]];
+#endif
+    unsigned r=(p>>11)*255/31,g=((p>>5)&63)*255/63,b=(p&31)*255/31;
+    unsigned l=(77*r+150*g+29*b+128)>>8;
+    return l|(r<<10)|(b<<20);
+}
+static void pc_nv21(void){
     for(unsigned y=0;y<240;y+=2){
         for(unsigned x=0;x<320;x+=2){
             const uint16_t *src=rgb+y*320+x;
-            uint32_t a=components[src[0]],b=components[src[1]];
-            uint32_t c=components[src[320]],d=components[src[321]];
+            uint32_t a=pc_component(src[0]),b=pc_component(src[1]);
+            uint32_t c=pc_component(src[320]),d=pc_component(src[321]);
             uint8_t *out=panel_frame+(318-x)*PANEL_PITCH+y;
             out[PANEL_PITCH]=a;out[0]=b;
             out[PANEL_PITCH+1]=c;out[1]=d;
@@ -43,6 +82,20 @@ static void present(void){
         if(!(y%16))poll();
     }
     apx_display_blit_nv21(0,0,PANEL_W,PANEL_H,panel_frame,panel_frame+PANEL_PITCH*PANEL_H,PANEL_PITCH);
+}
+#endif
+static void present(void){
+    display_idle();
+    if(apx_display_status()!=APX_DISPLAY_READY)return;
+#ifndef PC_FORCE_NV21
+    if(pc_pack_panel()){
+        pc_display_indexed(panel_frame,pc_colours,pc_used);
+        return;
+    }
+#endif
+#if defined(PC_RGB565) || defined(PC_FORCE_NV21)
+    pc_nv21();
+#endif
 }
 static void center(int y,const char *s,int ink){label(rgb,160-6*(int)strlen(s),y,s,ink);}
 static void notice(const char *s){

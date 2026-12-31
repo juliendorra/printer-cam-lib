@@ -20,6 +20,8 @@ def stage(root,OUT,headers,stream=False,core=None):
     export(sdk/'third_party/tinyusb',USB,OUT/'appotech-sdk/third_party/tinyusb','src')
     app=OUT/'printer5'
     # Apply only to the clean export. Never edit the user's upstream checkout.
+    subprocess.run(['patch','-p1','-F0','-f','-i',str(LIB/'driver'/'indexed.patch')],
+                   cwd=OUT/'appotech-sdk',check=True)
     for change in ('continuous.patch','stream.patch'):
         subprocess.run(['patch','-p1','-F0','-f','-i',str(LIB/'driver'/change)],cwd=app,check=True)
     for header in headers:
